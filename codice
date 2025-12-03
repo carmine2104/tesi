@@ -1,0 +1,198 @@
+import pulp
+
+# =============================================================================
+# 1. DEFINIZIONE DATI
+# =============================================================================
+
+T_max = 45 
+Time_range = range(T_max)
+
+Apps = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'l', 'm']
+Envs = ['DEV', 'TEST', 'PREPROD', 'PROD']
+
+Factory_Groups = {
+    'Alpha': sorted(['a', 'b', 'c']),
+    'Beta':  sorted(['d']),
+    'Gamma': sorted(['e', 'f']),
+    'Delta': sorted(['g', 'h', 'i', 'l', 'm'])
+}
+
+N_dev = ['a', 'g', 'm']
+A_ex  = ['d', 'e', 'f']
+
+P_max   = 3
+M       = 3
+
+Holidays = [7, 8, 9]
+At = {t: 0 if t in Holidays else 1 for t in Time_range}
+
+def task_exists(i, e):
+    if e == 'DEV' and i in N_dev: return False
+    return True
+
+def get_apps_by_factory_env(factory_name, env):
+    return [app for app in Factory_Groups[factory_name] if task_exists(app, env)]
+
+# =============================================================================
+# 2. MODELLO E VARIABILI
+# =============================================================================
+
+prob = pulp.LpProblem("RCPSP_Simplified_Sustainable", pulp.LpMaximize)
+
+# Variabili Decisionali
+x = pulp.LpVariable.dicts("x", 
+    ((i, e, t) for i in Apps for e in Envs for t in Time_range if task_exists(i,e)),
+    cat='Binary')
+
+delta_var = pulp.LpVariable.dicts("delta", Time_range, cat='Binary')
+Z = pulp.LpVariable("Makespan", lowBound=0, cat='Integer')
+
+# --- Variabili Indicatori Semplificate ---
+# y[t]: 1 se N(t)=3 (Crunch)
+y = pulp.LpVariable.dicts("y_crunch", Time_range, cat='Binary')
+
+# K_peak: Picco massimo in PROD
+K_peak = pulp.LpVariable("Env_Peak", lowBound=0, cat='Integer')
+
+S = {}
+C = {}
+for i in Apps:
+    for e in Envs:
+        if task_exists(i, e):
+            S[(i,e)] = pulp.lpSum([t * x[(i,e,t)] for t in Time_range])
+            C[(i,e)] = S[(i,e)] + 1
+
+# =============================================================================
+# 3. DEFINIZIONE INDICATORI (VINCOLI LOGICI)
+# =============================================================================
+
+# Calcolo N(t)
+N_t_expr = {}
+for t in Time_range:
+    active_vars = [x[(i,e,t)] for i in Apps for e in Envs if task_exists(i,e)]
+    N_t_expr[t] = pulp.lpSum(active_vars)
+
+for t in Time_range:
+    # Sociale: Definizione Crunch (y=1 se N>=3)
+    # N - 2.1 <= M*y
+    prob += N_t_expr[t] - 2.1 <= M * y[t]
+    
+    # Ambientale: Definizione Picco PROD
+    prod_vars = [x[(i,'PROD',t)] for i in Apps]
+    prob += K_peak >= pulp.lpSum(prod_vars)
+
+# =============================================================================
+# 4. FUNZIONE OBIETTIVO (PESI 1:1:1)
+# =============================================================================
+
+# A. ECONOMICO (Solo Makespan)
+# -1 punto per ogni settimana di durata
+I_e = 100 - (1.0 * Z)
+
+# B. SOCIALE (Solo Crunch)
+# -5 punti per ogni settimana a pieno carico (sforzo massimo)
+sum_crunch = pulp.lpSum([y[t] for t in Time_range])
+I_s = 100 - (5.0 * sum_crunch)
+
+# C. AMBIENTALE (Solo Picco)
+# -15 punti per ogni unità di picco
+I_a = 100 - (15.0 * K_peak)
+
+# Somma (Massimizzazione)
+prob += 5*I_e + I_s + I_a
+
+# =============================================================================
+# 5. VINCOLI STRUTTURALI (BASE RIGIDA)
+# =============================================================================
+
+# Assegnazione
+for i in Apps:
+    for e in Envs:
+        if task_exists(i, e):
+            prob += pulp.lpSum([x[(i,e,t)] for t in Time_range]) == 1
+
+# Makespan
+for i in Apps:
+    prob += Z >= C[(i, 'PROD')]
+
+# Waterfall
+valid_j_dev = [app for app in Apps if task_exists(app, 'DEV')]
+for i in Apps:
+    for j in valid_j_dev: prob += S[(i, 'TEST')] >= C[(j, 'DEV')]
+    for j in Apps: prob += S[(i, 'PREPROD')] >= C[(j, 'TEST')]
+    for j in Apps: prob += S[(i, 'PROD')] >= C[(j, 'PREPROD')]
+
+# Priorità Hard (Start-to-Start)
+def add_hard_priority(prob_ref, high_f, low_f, env):
+    high_apps = get_apps_by_factory_env(high_f, env)
+    low_apps  = get_apps_by_factory_env(low_f, env)
+    for h in high_apps:
+        for l in low_apps:
+            prob_ref += S[(h, env)] <= S[(l, env)]
+
+add_hard_priority(prob, 'Delta', 'Beta', 'DEV')
+add_hard_priority(prob, 'Beta', 'Gamma', 'DEV')
+add_hard_priority(prob, 'Gamma', 'Alpha', 'DEV')
+add_hard_priority(prob, 'Delta', 'Gamma', 'PREPROD')
+add_hard_priority(prob, 'Gamma', 'Beta', 'PREPROD')
+add_hard_priority(prob, 'Gamma', 'Alpha', 'PREPROD')
+Others = ['Alpha', 'Beta', 'Gamma']
+for env in ['TEST', 'PROD']:
+    for other in Others:
+        add_hard_priority(prob, 'Delta', other, env)
+
+# Risorse Core
+for t in Time_range:
+    active_vars = [x[(i,e,t)] for i in Apps for e in Envs if task_exists(i,e)]
+    ex_vars     = [x[(i,e,t)] for i in A_ex for e in Envs if task_exists(i,e)]
+    
+    N_t = N_t_expr[t]
+    N_ex_t = pulp.lpSum(ex_vars)
+    
+    prob += N_t <= P_max * At[t]
+    prob += N_ex_t <= M * delta_var[t]
+    prob += N_t <= 1 + M * (1 - delta_var[t])
+
+# =============================================================================
+# 6. RISOLUZIONE
+# =============================================================================
+
+print("Risoluzione Modello Semplificato (1 Componente per Indicatore)...")
+# Time Limit di sicurezza, ma dovrebbe essere molto veloce ora
+prob.solve(pulp.PULP_CBC_CMD(msg=True, timeLimit=1200, gapRel=0.0))
+
+if pulp.LpStatus[prob.status] == 'Optimal':
+    final_val = int(pulp.value(Z))
+    
+    print("\n" + "="*60)
+    print(f"SOLUZIONE OTTIMALE TROVATA")
+    print(f"Fine Progetto: Settimana {final_val}")
+    print(f"SCORE TOTALE: {pulp.value(prob.objective):.2f}")
+    print("="*60)
+    
+    print(f"\n--- PUNTEGGI ---")
+    print(f"ECONOMICO: {pulp.value(I_e):.2f} (Z={final_val})")
+    print(f"SOCIALE:   {pulp.value(I_s):.2f} (Settimane Full={int(pulp.value(sum_crunch))})")
+    print(f"AMBIENTALE:{pulp.value(I_a):.2f} (Picco PROD={int(pulp.value(K_peak))})")
+
+    print("\n--- GANTT ---")
+    for t in range(final_val + 1):
+        if t >= T_max: break
+        tasks = []
+        prod_cnt = 0
+        for i in Apps:
+            for e in Envs:
+                if task_exists(i, e) and pulp.value(x[(i,e,t)]) == 1:
+                    tasks.append(f"{i}-{e}")
+                    if e == 'PROD': prod_cnt += 1
+        
+        note = ""
+        if At[t] == 0: note = " [PAUSA]"
+        if len(tasks) == 3: note += " <CRUNCH>"
+        if prod_cnt >= 2:   note += f" <PEAK {prod_cnt}>"
+        
+        task_str = ", ".join(sorted(tasks)) if tasks else "-"
+        print(f"{t:<3} | {task_str}{note}")
+
+else:
+    print("Nessuna soluzione trovata (Stato: {pulp.LpStatus[prob.status]}).")
